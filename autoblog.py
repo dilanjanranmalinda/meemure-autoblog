@@ -6,6 +6,7 @@ import time
 from datetime import date, datetime
 from io import BytesIO
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import requests
 from PIL import Image
@@ -21,6 +22,12 @@ BLOGGER_TOKEN_JSON = os.environ.get("BLOGGER_TOKEN_JSON")
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "")
 POLLINATIONS_URL = "https://image.pollinations.ai/prompt"
 IMAGE_DIR = "generated"
+SL_TZ = ZoneInfo("Asia/Colombo")
+SINHALA_LABELS = {
+    "Village Life": "ගම් ජීවිතය",
+    "Travel": "සංචාර",
+    "Cultural": "සංස්කෘතික",
+}
 
 TOPICS = [
     {
@@ -61,7 +68,40 @@ TOPICS = [
 ]
 
 
-def build_prompt(topic, angle, today):
+def build_prompt(topic, angle, today, language="en"):
+    if language == "si":
+        return f"""You are a local storyteller from Meemure, Sri Lanka. Write a blog post in natural, respectful Sinhala (සිංහල).
+
+Topic (for context, do not copy as English in the article): {topic}
+Angle to explore: {angle}
+Today's date (for context only, do not force it into the text): {today}
+
+LANGUAGE & ACCURACY (very important):
+- Write the headline and entire body in Sinhala script only (Unicode Sinhala). Do not use transliteration.
+- Use clear, natural, grammatically correct Sinhala with proper spelling. Avoid slangy mixed Singlish.
+- Keep place names as commonly used in Sinhala: මීමුරේ, මහනුවර, නකල්ස්, ලක්ගල. Do not invent other spellings.
+- If unsure of a rare word, use a simple common Sinhala word instead.
+
+WRITING STYLE:
+- Sound like a real person sharing lived experience and impressions, not an AI assistant or a brochure.
+- Warm, clear, and natural tone with varied sentence lengths. Human rhythm, not robotic.
+- Open with a vivid hook about the place/experience itself. No "Welcome to", no "In this post", no "Today we will".
+- Never mention "blog", "article", "AI", "as an AI", website names, or meta commentary.
+- Avoid clichés and over-dramatic filler.
+- Write from a grounded, personal perspective, but do not invent specific statistics, exact prices, precise distances, named officials, or recent news events. Keep details general and experience-based.
+
+CONTENT:
+- Headline: natural and appealing, 6 to 10 Sinhala words. No quotes, no emojis, no colons.
+- Body: 450 to 700 words with helpful, engaging flow.
+- Use only these HTML tags: <h2>, <h3>, <p>, <ul>, <li>, <strong>, <em>. No links, no <html>/<head>/<body>, no scripts or styles.
+- Structure with 2-3 short <h2> sections where it fits naturally.
+
+Reply in exactly this format:
+TITLE: <headline>
+CONTENT:
+<article html>
+"""
+
     return f"""You are a local storyteller writing from Meemure, Sri Lanka. Write a blog post in your own words.
 
 Topic: {topic}
@@ -97,9 +137,17 @@ def list_model_names(client):
         return []
 
 
-def generate_post(topic_meta, today):
+def is_mostly_sinhala(text):
+    letters = re.findall(r"[A-Za-z\u0D80-\u0DFF]", text)
+    if not letters:
+        return False
+    sinhala = [c for c in letters if "\u0D80" <= c <= "\u0DFF"]
+    return len(sinhala) / len(letters) >= 0.75
+
+
+def generate_post(topic_meta, today, language="en"):
     client = genai.Client(api_key=GEMINI_API_KEY)
-    prompt = build_prompt(topic_meta["title"], topic_meta["angle"], today)
+    prompt = build_prompt(topic_meta["title"], topic_meta["angle"], today, language=language)
     available = list_model_names(client)
     candidates = [GEMINI_MODEL, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"]
     models = [m for m in candidates if m and (not available or m in available)]
@@ -125,8 +173,12 @@ def generate_post(topic_meta, today):
                     continue
                 title = match.group(1).strip().strip('"').strip("'")
                 content = match.group(2).strip()
-                if len(re.sub(r"<[^>]+>", "", content)) < 350:
+                plain = re.sub(r"<[^>]+>", "", content)
+                if len(plain) < 350:
                     print(f"[generate] model={model} attempt={attempt} content too short")
+                    continue
+                if language == "si" and not is_mostly_sinhala(title + " " + plain):
+                    print(f"[generate] model={model} attempt={attempt} not enough Sinhala text")
                     continue
                 return title, content
             except Exception as exc:
@@ -135,14 +187,15 @@ def generate_post(topic_meta, today):
     return None, None
 
 
-def generate_ai_image(title, angle):
+def generate_ai_image(title, angle, language="en"):
     prompt = (
         f"Editorial travel photograph for a story titled '{title}'. "
         f"Scene: {angle}. Setting: Meemure village and Knuckles mountain range, Sri Lanka. "
         "Photorealistic, natural light, vivid realistic colors, cinematic landscape composition, "
         "no text, no watermark, no logos, no captions, no close-up faces."
     )
-    seed = date.today().toordinal() % 100000
+    day_seed = datetime.now(SL_TZ).date().toordinal() % 100000
+    seed = day_seed + (7000 if language == "si" else 0)
     url = (
         f"{POLLINATIONS_URL}/{quote(prompt, safe='')}"
         f"?width=1024&height=576&seed={seed}"
@@ -163,8 +216,9 @@ def generate_ai_image(title, angle):
                 (width - patch_width, height - 2 * patch_height, width, height - patch_height)
             )
             image.paste(patch, (width - patch_width, height - patch_height))
-            slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60]
-            filename = f"{date.today().isoformat()}-{slug}.jpg"
+            slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:50]
+            suffix = "-si" if language == "si" else ""
+            filename = f"{datetime.now(SL_TZ).date().isoformat()}{suffix}-{slug or 'meemure'}.jpg"
             os.makedirs(IMAGE_DIR, exist_ok=True)
             path = os.path.join(IMAGE_DIR, filename)
             image.save(path, "JPEG", quality=90)
@@ -219,7 +273,7 @@ def embed_image(content_html, image_src, alt):
     return img_html + content_html
 
 
-def publish_live(title, content_html, label):
+def publish_live(title, content_html, labels):
     token_data = json.loads(BLOGGER_TOKEN_JSON)
     creds = Credentials.from_authorized_user_info(token_data, SCOPES)
     service = build("blogger", "v3", credentials=creds)
@@ -228,16 +282,17 @@ def publish_live(title, content_html, label):
     for post in existing.get("items", []):
         if post.get("title") == title:
             print(f"[publish] duplicate title found (post {post['id']}) - skipping")
-            return
+            return None
 
     body = {
         "kind": "blogger#post",
         "title": title,
         "content": content_html,
-        "labels": [label],
+        "labels": labels,
     }
     result = service.posts().insert(blogId=BLOG_ID, body=body, isDraft=False).execute()
     print(f"[publish] LIVE post created: {result.get('url')}")
+    return result
 
 
 def main():
@@ -248,6 +303,11 @@ def main():
         print("ERROR: BLOGGER_TOKEN_JSON env var is missing")
         sys.exit(1)
 
+    language = os.environ.get("POST_LANGUAGE", "en").strip().lower()
+    if language not in {"en", "si"}:
+        print(f"ERROR: unsupported POST_LANGUAGE '{language}' (use 'en' or 'si')")
+        sys.exit(1)
+
     custom_topic = os.environ.get("CUSTOM_TOPIC", "").strip()
     if custom_topic:
         meta = {
@@ -256,17 +316,17 @@ def main():
             "label": "Travel",
         }
     else:
-        meta = TOPICS[date.today().toordinal() % len(TOPICS)]
+        meta = TOPICS[datetime.now(SL_TZ).date().toordinal() % len(TOPICS)]
 
-    today = date.today().strftime("%B %d, %Y")
-    print(f"[run] {datetime.now().isoformat()} topic={meta['title']}")
+    today = datetime.now(SL_TZ).strftime("%B %d, %Y")
+    print(f"[run] {datetime.now(SL_TZ).isoformat()} lang={language} topic={meta['title']}")
 
-    title, content_html = generate_post(meta, today)
+    title, content_html = generate_post(meta, today, language=language)
     if not title or not content_html:
         print("[run] failed to generate article")
         sys.exit(1)
 
-    image_src = generate_ai_image(meta["title"], meta["angle"])
+    image_src = generate_ai_image(meta["title"], meta["angle"], language=language)
     if not image_src:
         print("[run] AI image unavailable - trying stock photo fallback")
         image_src = find_stock_image(f"{meta['title']} {meta['angle']} Sri Lanka")
@@ -275,7 +335,11 @@ def main():
     else:
         print("[run] publishing without image (no image source available)")
 
-    publish_live(title, content_html, meta["label"])
+    label = SINHALA_LABELS.get(meta["label"], meta["label"]) if language == "si" else meta["label"]
+    labels = [label]
+    if language == "si":
+        labels.append("සිංහල")
+    publish_live(title, content_html, labels)
 
 
 if __name__ == "__main__":
