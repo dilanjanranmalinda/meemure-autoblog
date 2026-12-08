@@ -209,13 +209,6 @@ def generate_ai_image(title, angle, language="en"):
             and len(response.content) > 1000
         ):
             image = Image.open(BytesIO(response.content)).convert("RGB")
-            width, height = image.size
-            patch_width = int(width * 0.30)
-            patch_height = int(height * 0.14)
-            patch = image.crop(
-                (width - patch_width, height - 2 * patch_height, width, height - patch_height)
-            )
-            image.paste(patch, (width - patch_width, height - patch_height))
             slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:50]
             suffix = "-si" if language == "si" else ""
             filename = f"{datetime.now(SL_TZ).date().isoformat()}{suffix}-{slug or 'meemure'}.jpg"
