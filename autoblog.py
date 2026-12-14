@@ -9,7 +9,7 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import requests
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from google import genai
@@ -23,6 +23,7 @@ PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "")
 POLLINATIONS_URL = "https://image.pollinations.ai/prompt"
 IMAGE_DIR = "generated"
 SL_TZ = ZoneInfo("Asia/Colombo")
+IMAGE_FOOTER_LABEL = "Meemure Village – Discover the Hidden Beauty of Nature."
 SINHALA_LABELS = {
     "Village Life": "ගම් ජීවිතය",
     "Travel": "සංචාර",
@@ -145,6 +146,106 @@ def is_mostly_sinhala(text):
     return len(sinhala) / len(letters) >= 0.75
 
 
+def _load_font(size):
+    for name in (
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "DejaVuSans-Bold.ttf",
+        "DejaVuSans.ttf",
+        "Arial.ttf",
+    ):
+        try:
+            return ImageFont.truetype(name, size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def _draw_spaced_text(draw, x, y, text, font, fill, spacing=2, stroke_width=0, stroke_fill=None):
+    cursor = x
+    for ch in text:
+        draw.text(
+            (cursor, y),
+            ch,
+            font=font,
+            fill=fill,
+            stroke_width=stroke_width,
+            stroke_fill=stroke_fill,
+        )
+        bbox = draw.textbbox((0, 0), ch, font=font)
+        cursor += (bbox[2] - bbox[0]) + spacing
+    return cursor - x
+
+
+def _measure_spaced_text(draw, text, font, spacing=2):
+    width = 0
+    height = 0
+    for i, ch in enumerate(text):
+        bbox = draw.textbbox((0, 0), ch, font=font)
+        width += (bbox[2] - bbox[0])
+        height = max(height, bbox[3] - bbox[1])
+        if i < len(text) - 1:
+            width += spacing
+    return width, height
+
+
+def add_footer_label(image, label=IMAGE_FOOTER_LABEL):
+    img = image.convert("RGB")
+    width, height = img.size
+    bar_h = max(62, int(height * 0.145))
+    bar_top = height - bar_h
+
+    # Full-width blurred bottom strip to hide any AI badge/watermark.
+    strip = img.crop((0, bar_top, width, height)).filter(ImageFilter.GaussianBlur(radius=14))
+    darken = Image.new("RGBA", strip.size, (10, 20, 16, 65))
+    strip = Image.alpha_composite(strip.convert("RGBA"), darken).convert("RGB")
+    img.paste(strip, (0, bar_top))
+
+    # subtle top hairline
+    line = Image.new("RGBA", (width, 1), (255, 255, 255, 50))
+    img.paste(Image.alpha_composite(Image.new("RGBA", (width, 1), (0, 0, 0, 0)), line).convert("RGB"), (0, bar_top))
+
+    draw = ImageDraw.Draw(img)
+    font = _load_font(max(16, width // 44))
+    spacing = max(1, width // 420)
+    text_w, text_h = _measure_spaced_text(draw, label, font, spacing=spacing)
+    if text_w > width - 48:
+        font = _load_font(max(13, width // 54))
+        spacing = max(1, width // 600)
+        text_w, text_h = _measure_spaced_text(draw, label, font, spacing=spacing)
+
+    x = max(24, (width - text_w) // 2)
+    y = bar_top + max(0, (bar_h - text_h) // 2) + 1
+
+    # Soft shadow for legibility (no solid box).
+    shadow = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(shadow)
+    _draw_spaced_text(sdraw, x + 1, y + 2, label, font, fill=(0, 0, 0, 160), spacing=spacing)
+    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=1.5))
+    img_rgba = Image.alpha_composite(img.convert("RGBA"), shadow)
+    draw = ImageDraw.Draw(img_rgba)
+    _draw_spaced_text(draw, x, y, label, font, fill=(245, 248, 244, 248), spacing=spacing)
+    return img_rgba.convert("RGB")
+
+
+def save_labeled_image(image, title, language="en", source="image"):
+    labeled = add_footer_label(image)
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:50]
+    suffix = "-si" if language == "si" else ""
+    source_suffix = f"-{source}" if source and source != "image" else ""
+    filename = f"{datetime.now(SL_TZ).date().isoformat()}{suffix}{source_suffix}-{slug or 'meemure'}.jpg"
+    os.makedirs(IMAGE_DIR, exist_ok=True)
+    path = os.path.join(IMAGE_DIR, filename)
+    labeled.save(path, "JPEG", quality=90)
+    repo = os.environ.get("GITHUB_REPOSITORY") or "dilanjanranmalinda/meemure-autoblog"
+    branch = os.environ.get("GITHUB_REF_NAME") or "main"
+    hosted_url = f"https://raw.githubusercontent.com/{repo}/{branch}/{IMAGE_DIR}/{filename}"
+    print(f"[image] saved labeled {source} image: {path}")
+    return hosted_url
+
+
 def generate_post(topic_meta, today, language="en"):
     client = genai.Client(api_key=GEMINI_API_KEY)
     prompt = build_prompt(topic_meta["title"], topic_meta["angle"], today, language=language)
@@ -209,16 +310,8 @@ def generate_ai_image(title, angle, language="en"):
             and len(response.content) > 1000
         ):
             image = Image.open(BytesIO(response.content)).convert("RGB")
-            slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:50]
-            suffix = "-si" if language == "si" else ""
-            filename = f"{datetime.now(SL_TZ).date().isoformat()}{suffix}-{slug or 'meemure'}.jpg"
-            os.makedirs(IMAGE_DIR, exist_ok=True)
-            path = os.path.join(IMAGE_DIR, filename)
-            image.save(path, "JPEG", quality=90)
-            repo = os.environ.get("GITHUB_REPOSITORY") or "dilanjanranmalinda/meemure-autoblog"
-            branch = os.environ.get("GITHUB_REF_NAME") or "main"
-            hosted_url = f"https://raw.githubusercontent.com/{repo}/{branch}/{IMAGE_DIR}/{filename}"
-            print(f"[image] Pollinations image saved: {path}")
+            hosted_url = save_labeled_image(image, title, language=language, source="ai")
+            print(f"[image] Pollinations image ready: {hosted_url}")
             return hosted_url
         print(f"[image] Pollinations failed: status={response.status_code} type={content_type}")
     except Exception as exc:
@@ -226,7 +319,7 @@ def generate_ai_image(title, angle, language="en"):
     return None
 
 
-def find_stock_image(query, width=1200):
+def find_stock_image(query, width=1200, title=None, language="en"):
     if not PEXELS_API_KEY:
         return None
     queries = [query, "Meemure Sri Lanka mountains", "Sri Lanka landscape"]
@@ -248,8 +341,17 @@ def find_stock_image(query, width=1200):
                 continue
             m = re.search(r"(https?://[^?]+)", base)
             if m:
+                image_url = f"{m.group(1)}?auto=compress&cs=tinysrgb&w={width}"
                 print(f"[image] stock photo found for '{q}'")
-                return f"{m.group(1)}?auto=compress&cs=tinysrgb&w={width}"
+                try:
+                    img_resp = requests.get(image_url, timeout=30)
+                    content_type = img_resp.headers.get("content-type", "")
+                    if img_resp.status_code == 200 and content_type.startswith("image/") and len(img_resp.content) > 1000:
+                        image = Image.open(BytesIO(img_resp.content)).convert("RGB")
+                        return save_labeled_image(image, title or q, language=language, source="stock")
+                except Exception as exc:
+                    print(f"[image] stock image labeling failed: {str(exc)[:120]}")
+                return image_url
         except Exception as exc:
             print(f"[image] stock query '{q}' failed: {str(exc)[:100]}")
     return None
@@ -322,7 +424,7 @@ def main():
     image_src = generate_ai_image(meta["title"], meta["angle"], language=language)
     if not image_src:
         print("[run] AI image unavailable - trying stock photo fallback")
-        image_src = find_stock_image(f"{meta['title']} {meta['angle']} Sri Lanka")
+        image_src = find_stock_image(f"{meta['title']} {meta['angle']} Sri Lanka", title=title, language=language)
     if image_src:
         content_html = embed_image(content_html, image_src, title)
     else:
